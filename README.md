@@ -4,7 +4,8 @@
 >
 > - The merged build is on the [`3.0` branch](https://github.com/Treto420/GTANG/tree/3.0). It's still being tested.
 > - Once it's tested, 3.0 becomes `main` and this README gets updated.
-> - Until then, everything below is unchanged and still works.
+> - The [latest release](https://github.com/Treto420/GTANG/releases/latest) is now **OpenGTANG 2.86.4**: download `OpenGTANG_v2.86.4.zip` and follow `INSTALL.txt` inside it.
+> - The guide below is the original GTA x Beam (2.83). Its files are in the [v2.83 release](https://github.com/Treto420/GTANG/releases/tag/v2.83) (`GTA_X_BEAM_v2.83.zip`) and still work.
 
 # GTA x Beam
 
