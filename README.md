@@ -1,3 +1,11 @@
+> [!IMPORTANT]
+> ## OpenGTANG & GTANG merge in progress!
+> [OpenGTANG](https://github.com/SystemDetonation/OpenGTANG) (SystemDetonation's improved version of this mod) is being merged into GTANG. Treto420 and SystemDetonation are combining both into one mod, **v3.00**, and will keep working on it together in this repo.
+>
+> - The merged build is on the [`3.0` branch](https://github.com/Treto420/GTANG/tree/3.0). It's still being tested.
+> - Once it's tested, 3.0 becomes `main` and this README gets updated.
+> - Until then, everything below is unchanged and still works.
+
 # GTA x Beam
 
 **Drive BeamNG.drive's soft-body cars in GTA V's world.**
