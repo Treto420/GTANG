@@ -116,7 +116,7 @@
 #include "carmodel.h"
 #include "shv.h"
 
-#define D1_VERSION "2.86.4"
+#define D1_VERSION "2.86.5"
 
 namespace
 {
@@ -4650,6 +4650,7 @@ namespace
 		// 2.53 took them out at once: a hole the car could reach first), and when each spot was swapped last
 		std::unordered_map<int64_t, double> stale, swapT;
 		uint32_t swapHeld = 0, staleGone = 0, swapKept = 0, whyLogs = 0;  // swapKept: v2.74; whyLogs: v2.75
+		uint32_t swapKeptSide = 0;  // v2.86.5: MeetsFromEdge checks met through a side tile (the tile towards the car is a corner neighbour)
 		double   whyLogT = -10;  // v2.86.3: the last "to swap" line (at most 2 a second: your 2.86.2 log had 60 in under a second)
 		uint32_t whySkipped = 0; // v2.86.3: "to swap" lines not logged since the last one
 		int      pitPts = 0, spikePts = 0;  // (v2.55: points lifted out of pits, lowered from spikes)
@@ -4971,9 +4972,24 @@ namespace
 	bool MeetsFromEdge(const WTile& t, const WTile* from)
 	{
 		if (!from || from->state != 2 || VoidCount(t) * 10 > t.n * t.n) return false;
-		int          cnt = 0;
-		const double d = EdgeDiff(t, *from, cnt);
-		return cnt >= 3 && d < 0.5;
+		auto meets = [](const WTile& a, const WTile& b) {
+			int          cnt = 0;
+			const double d = EdgeDiff(a, b, cnt);
+			return cnt >= 3 && d < 0.5;
+		};
+		const int di = from->i - t.i, dj = from->j - t.j;
+		if (!(di && dj)) return meets(t, *from);
+		// v2.86.5: the tile towards the car is a corner neighbour (a road at an angle to the grid): EdgeDiff has its one corner point
+		// only, so the 3-point rule never held (your 2.86.4 highway log: ~9700 swaps, 376 of 569 logged ones "1 points, 0.00 m
+		// apart", 298 swapped tiles taken out with no new one: holes). Same ground = it meets a finished side tile that meets `from`.
+		for (const auto& s : { WKey(t.i + di, t.j), WKey(t.i, t.j + dj) }) {
+			auto it = g_world.tiles.find(s);
+			if (it != g_world.tiles.end() && it->second.state == 2 && meets(t, it->second) && meets(it->second, *from)) {
+				++g_world.swapKeptSide;
+				return true;
+			}
+		}
+		return false;
 	}
 	bool LevelFits(const WTile& cand, const WPlane& p, const WTile* from)
 	{
@@ -7252,10 +7268,10 @@ namespace
 		    "the car's level (left empty), %u levels moved onto their own ground; v2.54: %u swaps held (that spot was swapped under 5 s ago), %u swapped tiles "
 		    "taken out after 2 s without a new one, %zu waiting for their new one; v2.55: %d points lifted out of narrow pits, %d lowered from narrow spikes; "
 		    "v2.62: %u points under an overpass (the road under it, not its deck), %u points across gaps in a deck (joints) joined; v2.63: %u tiles near the car "
-		    "sent at once with their empty cells left out; v2.74: %u checks kept a tile because it meets the tile towards the car",
+		    "sent at once with their empty cells left out; v2.74: %u checks kept a tile because it meets the tile towards the car (v2.86.5: %u checks met it through a side tile, the tile towards the car being a corner neighbour)",
 			w.swaps, w.levelMiss, w.voidPts, w.voidTiles, w.keptRm, g_cfg.worldKeepTris, w.idleSent, w.noLevelTiles, w.levelMoved, w.swapHeld, w.staleGone, w.stale.size(), w.pitPts, w.spikePts,
-			w.underPts, w.jointPts, w.soonPartial, w.swapKept);
-		w.swapKept = 0;
+			w.underPts, w.jointPts, w.soonPartial, w.swapKept, w.swapKeptSide);
+		w.swapKept = w.swapKeptSide = 0;
 		w.swaps = w.levelMiss = w.voidPts = w.voidTiles = w.keptRm = w.idleSent = w.noLevelTiles = w.levelMoved = w.swapHeld = w.staleGone = 0;
 		w.pitPts = w.spikePts = 0;
 		w.underPts = w.jointPts = w.soonPartial = 0;
