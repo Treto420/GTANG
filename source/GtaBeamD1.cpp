@@ -116,7 +116,7 @@
 #include "carmodel.h"
 #include "shv.h"
 
-#define D1_VERSION "2.86.5"
+#define D1_VERSION "2.86.6"
 
 namespace
 {
@@ -4585,6 +4585,7 @@ namespace
 		bool                  noDraft = false; // no draft for it (too many points without ground)
 		bool                  sent = false;    // the finished tile is in BeamNG
 		bool                  acked = false;   // BeamNG built what was sent last
+		double                sentT = 0;       // v2.86.6: when it was last sent (not built by BeamNG 3 s later: sent again)
 		bool                  pre = false;     // measured ahead of need (the ring around the car): not sent until wanted
 		bool                  disk = false;    // from the saved map
 		double                lv = 0;          // v2.43: its level: its ground's height at its centre (measured)
@@ -4650,6 +4651,7 @@ namespace
 		// 2.53 took them out at once: a hole the car could reach first), and when each spot was swapped last
 		std::unordered_map<int64_t, double> stale, swapT;
 		uint32_t swapHeld = 0, staleGone = 0, swapKept = 0, whyLogs = 0;  // swapKept: v2.74; whyLogs: v2.75
+		uint32_t resent = 0, jointResent = 0;  // v2.86.6: tiles sent again (BeamNG hadn't built them in 3 s); neighbours sent again with a joint closed
 		uint32_t swapKeptSide = 0;  // v2.86.5: MeetsFromEdge checks met through a side tile (the tile towards the car is a corner neighbour)
 		double   whyLogT = -10;  // v2.86.3: the last "to swap" line (at most 2 a second: your 2.86.2 log had 60 in under a second)
 		uint32_t whySkipped = 0; // v2.86.3: "to swap" lines not logged since the last one
@@ -5481,6 +5483,7 @@ namespace
 			}
 		}
 		t.acked = false;
+		t.sentT = NowSeconds();
 		t.lastUse = w.tick;
 		if (draft) {
 			t.draft = true;
@@ -5822,44 +5825,90 @@ namespace
 	}
 
 	// v2.62: a point with no ground at the level (none found, or the ground far under it) that has the level's ground within
-	// 1 m on both sides of it (along a row, a column or a diagonal) is a gap in a deck (an expansion joint the rays slipped
-	// through), not its edge: joined across. 2.61 left those out: a 0.5 to 1.5 m hole across the road (your "3 foot holes" on
-	// the highways). shortcut: the tile's own points only (a joint right on a tile's edge stays); look into finished
-	// neighbours like FillPits does if holes still show there.
+	// reach on both sides of it (along a row, a column or a diagonal) is a gap in a deck (an expansion joint or a grate the rays
+	// slipped through), not its edge: joined across. 2.61 left those out: a 0.5 to 1.5 m hole across the road.
+	// v2.86.6: the far side may be in a finished neighbour at the same level (2.62 looked at the tile's own points only, so a
+	// joint on a tile's edge stayed a hole: the grate on your bridge by the airport, ground ids -1 under the parked car), points
+	// left out as another level's ground count as gaps too, and the reach is 2 m (a gap up to 4 m across a deck).
 	int JoinGaps(WTile& t)
 	{
-		const int    n = t.n, reach = std::max(1, int(1.0 / t.step + 1e-6));
+		if (t.noLevel) return 0;
+		const int    n = t.n, r = std::max(1, int(2.0 / t.step + 1e-6)), m = n + 2 * r;
 		const double D = std::max(0.5, double(g_cfg.worldDropM));
+		// the tile with a margin of r points around it, from finished neighbours at its level (as FillPits)
+		std::vector<float>   E(size_t(m) * m, NAN);
+		std::vector<uint8_t> P(size_t(m) * m, 0);
+		for (int dj = -1; dj <= 1; ++dj)
+			for (int di = -1; di <= 1; ++di) {
+				const WTile* nb = &t;
+				if (di || dj) {
+					auto it = g_world.tiles.find(WKey(t.i + di, t.j + dj));
+					if (it == g_world.tiles.end() || it->second.state != 2 || it->second.noLevel || it->second.n != n || fabs(it->second.step - t.step) > 1e-4f ||
+					    fabs(it->second.lv - t.lv) > g_cfg.worldLevelM)
+						continue;
+					nb = &it->second;
+				}
+				for (int b = 0; b < m; ++b)
+					for (int a = 0; a < m; ++a) {
+						const int ga = a - r - di * (n - 1), gb = b - r - dj * (n - 1);
+						if (ga < 0 || gb < 0 || ga >= n || gb >= n) continue;
+						if ((di || dj) && P[b * m + a]) continue;  // (shared edges: the tile's own)
+						E[b * m + a] = nb->z[gb * n + ga];
+						P[b * m + a] = nb->ps[gb * n + ga] ? nb->ps[gb * n + ga] : 9;  // (9: known, not needed)
+					}
+			}
 		auto lvAt = [&](int a, int b) { return t.rz + t.rx * (t.i * WTileM() + a * t.step - t.rcx) + t.ry * (t.j * WTileM() + b * t.step - t.rcy); };
-		auto atLevel = [&](int a, int b) {
-			if (a < 0 || b < 0 || a >= n || b >= n) return false;
-			const int k = b * n + a;
-			return t.ps[k] == 2 && std::isfinite(t.z[k]) && fabs(t.z[k] - lvAt(a, b)) <= D;
+		auto atLevel = [&](int a, int b) {  // (a, b: the tile's point coordinates, the margin outside 0..n-1)
+			if (a < -r || b < -r || a >= n + r || b >= n + r) return false;
+			const int e = (b + r) * m + a + r;
+			return P[e] == 2 && std::isfinite(E[e]) && fabs(E[e] - lvAt(a, b)) <= D;
 		};
 		static const int dirs[4][2] = { { 1, 0 }, { 0, 1 }, { 1, 1 }, { 1, -1 } };
 		int cnt = 0;
 		for (int b = 0; b < n; ++b)
 			for (int a = 0; a < n; ++a) {
 				const int  k = b * n + a;
-				const bool gap = (t.ps[k] == 3 && !std::isfinite(t.z[k])) || (t.ps[k] == 2 && std::isfinite(t.z[k]) && t.z[k] < lvAt(a, b) - D);
+				const bool gap = ((t.ps[k] == 3 || t.ps[k] == 5) && !std::isfinite(t.z[k])) || (t.ps[k] == 2 && std::isfinite(t.z[k]) && t.z[k] < lvAt(a, b) - D);
 				if (!gap) continue;
 				for (const auto& dv : dirs) {
 					int q1 = 0, q2 = 0;
-					for (int q = 1; q <= reach && !q1; ++q)
+					for (int q = 1; q <= r && !q1; ++q)
 						if (atLevel(a + dv[0] * q, b + dv[1] * q)) q1 = q;
-					for (int q = 1; q <= reach && !q2; ++q)
+					for (int q = 1; q <= r && !q2; ++q)
 						if (atLevel(a - dv[0] * q, b - dv[1] * q)) q2 = q;
 					if (!q1 || !q2) continue;
-					const int k1 = (b + dv[1] * q1) * n + a + dv[0] * q1, k2 = (b - dv[1] * q2) * n + a - dv[0] * q2;
-					t.z[k] = float((double(t.z[k1]) * q2 + double(t.z[k2]) * q1) / (q1 + q2));
-					t.mat[k] = t.mat[q1 <= q2 ? k1 : k2];
+					const int e1 = (b + dv[1] * q1 + r) * m + a + dv[0] * q1 + r, e2 = (b - dv[1] * q2 + r) * m + a - dv[0] * q2 + r;
+					t.z[k] = float((double(E[e1]) * q2 + double(E[e2]) * q1) / (q1 + q2));
+					const int a1 = a + dv[0] * q1, b1 = b + dv[1] * q1, a2 = a - dv[0] * q2, b2 = b - dv[1] * q2;  // (a material from this tile's side)
+					const bool in1 = a1 >= 0 && b1 >= 0 && a1 < n && b1 < n, in2 = a2 >= 0 && b2 >= 0 && a2 < n && b2 < n;
+					if (in1 || in2) t.mat[k] = in1 ? t.mat[b1 * n + a1] : t.mat[b2 * n + a2];
+					if (t.ps[k] == 5 && t.voids > 0) --t.voids;
 					t.ps[k] = 2;
 					t.src[k] = 2;
+					E[(b + r) * m + a + r] = t.z[k];
+					P[(b + r) * m + a + r] = 2;
 					++cnt;
 					break;
 				}
 			}
 		return cnt;
+	}
+
+	// v2.86.6: a tile just finished: its finished, sent neighbours may have a joint on their shared edge that only this tile's
+	// points can close (their far side): joined now and sent to BeamNG again
+	void JoinNeighbourGaps(const WTile& t)
+	{
+		for (int dj = -1; dj <= 1; ++dj)
+			for (int di = -1; di <= 1; ++di) {
+				if (!di && !dj) continue;
+				auto it = g_world.tiles.find(WKey(t.i + di, t.j + dj));
+				if (it == g_world.tiles.end() || it->second.state != 2 || !it->second.sent) continue;
+				const int c = JoinGaps(it->second);
+				if (!c) continue;
+				g_world.jointPts += uint32_t(c);
+				++g_world.jointResent;
+				WorldSendTile(it->second, false);
+			}
 	}
 
 	// all points of a pass answered: the next finer pass where it's needed, or done (holes filled from neighbours / left
@@ -6244,6 +6293,7 @@ namespace
 		FitPlane(t);
 		t.lv = t.planeOk ? t.pz : t.lvE;
 		t.state = 2;
+		JoinNeighbourGaps(t);  // v2.86.6
 		if (g_cfg.worldDebug) Log("ground dbg: %d,%d finished: level %.2f (made for %.2f), %d points left out%s", t.i, t.j, t.lv, t.lvE, t.voids, t.pre ? " (ring)" : "");
 		++w.tilesDone;
 		w.raysDone += t.rays;
@@ -7272,6 +7322,9 @@ namespace
 			w.swaps, w.levelMiss, w.voidPts, w.voidTiles, w.keptRm, g_cfg.worldKeepTris, w.idleSent, w.noLevelTiles, w.levelMoved, w.swapHeld, w.staleGone, w.stale.size(), w.pitPts, w.spikePts,
 			w.underPts, w.jointPts, w.soonPartial, w.swapKept, w.swapKeptSide);
 		w.swapKept = w.swapKeptSide = 0;
+		Log("ground: v2.86.6: %u tiles sent again (BeamNG hadn't built them 3 s after they were sent: a lost message); %u built tiles sent again with a deck joint on their edge closed",
+			w.resent, w.jointResent);
+		w.resent = w.jointResent = 0;
 		w.swaps = w.levelMiss = w.voidPts = w.voidTiles = w.keptRm = w.idleSent = w.noLevelTiles = w.levelMoved = w.swapHeld = w.staleGone = 0;
 		w.pitPts = w.spikePts = 0;
 		w.underPts = w.jointPts = w.soonPartial = 0;
@@ -8066,6 +8119,21 @@ namespace
 			if (g_cfg.worldKeepTris > 0 && w.tick % 10 == 0) WorldKeepBudget(rm, nrm);
 			if (nrm) DrvSend(("{\"t\":\"rm\",\"ids\":[" + rm + "]}").c_str());
 			const double now = NowSeconds();
+			// v2.86.6: a tile BeamNG hasn't built 3 s after it was sent is sent again. A tile is one UDP message in pieces; one lost
+			// piece lost the tile for good (your 2.86.5 log: BeamNG froze 1.7 s a frame loading the traffic twins at the first F10,
+			// then had 30 of the 49 tiles around Franklin's; 16 stayed unbuilt for 80 s: the holes there). At most 8 a check.
+			if (w.tick % 15 == 0) {
+				int again = 0;
+				for (auto& kv : w.tiles) {
+					WTile& t = kv.second;
+					if (again >= 8) break;
+					if (!(t.sent || t.draft) || t.acked || t.healOld || now - t.sentT < 3.0) continue;
+					t.sentT = now;  // (also when a draft can't be sent again: no retry every check)
+					WorldSendTile(t, !t.sent);
+					++again;
+					++w.resent;
+				}
+			}
 			// v2.5: the wall scan of finished tiles (before they go to BeamNG)
 			WorldWallsTick(costOf);
 			// finished tiles: to BeamNG (a finished tile replacing a draft waits while the car is on it); ring tiles that are
@@ -8124,6 +8192,8 @@ namespace
 						if (g_cfg.worldDebug) Log("ground dbg: %d,%d from the cache: level %.2f (made for %.2f), the car's there %.2f (from %s)", i, j, t.lv, t.lvE, E, from ? "a neighbour" : "the car");
 						auto& slot = w.tiles[k];
 						slot = std::move(t);
+						w.jointPts += uint32_t(JoinGaps(slot));  // v2.86.6: joints on its edges with the tiles around it now
+						JoinNeighbourGaps(slot);
 						if (slot.wallsDone) WorldSendTile(slot, false);  // (v2.5: else after its wall scan)
 						++w.fromCache;
 						++fromStore;
@@ -8135,6 +8205,8 @@ namespace
 						if (g_cfg.worldDebug) Log("ground dbg: %d,%d from the saved map: level %.2f, the car's there %.2f (from %s)", i, j, t.lv, E, from ? "a neighbour" : "the car");
 						auto& slot = w.tiles[k];
 						slot = std::move(t);
+						w.jointPts += uint32_t(JoinGaps(slot));  // v2.86.6: joints on its edges with the tiles around it now
+						JoinNeighbourGaps(slot);
 						if (slot.wallsDone) WorldSendTile(slot, false);  // (v2.5: else after its wall scan)
 						++w.fromDisk;
 						++fromStore;
